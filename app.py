@@ -1,48 +1,93 @@
-from flask import Flask, render_template, request
+# fastapi
 
-from transformers import PegasusForConditionalGeneration, PegasusTokenizer
+from fastapi import FastAPI, Request
+from pydantic import BaseModel
+from transformers import T5ForConditionalGeneration, T5Tokenizer
 import torch
+import re
+from fastapi.templating import Jinja2Templates #UI
+from fastapi.responses import HTMLResponse #UI
+from fastapi.staticfiles import StaticFiles #UI
 
-app = Flask(__name__)
 
-model_name = "google/pegasus-xsum"
-tokenizer = PegasusTokenizer.from_pretrained(model_name)
+# initialize our fastapi app
+app = FastAPI(title="Text Summarizer App", description="Text Summarization using T5", version="1.0")
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
-model = PegasusForConditionalGeneration.from_pretrained(model_name).to(device)
 
-@app.route('/')
-def home():
-    return render_template('index.html')
+# model & tokenizer
+model = T5ForConditionalGeneration.from_pretrained("./saved_summary_model")
+tokenizer = T5Tokenizer.from_pretrained("./saved_summary_model")
 
-@app.route('/text-summarization', methods=["POST"])
-def summarize():
 
-    if request.method == "POST":
+# set our device
 
-        inputtext = request.form["inputtext_"]
 
-        input_text = "summarize: " + inputtext
+if torch.backends.mps.is_available():
+    device = torch.device("mps")
+elif torch.cuda.is_available():
+    device = torch.device("cuda")
+else:
+    device = torch.device("cpu")
 
-        tokenized_text = tokenizer.encode(input_text, return_tensors='pt', max_length=512).to(device)
-        summary_ = model.generate(tokenized_text, min_length=30, max_length=300)
-        summary = tokenizer.decode(summary_[0], skip_special_tokens=True)
+model.to(device)
 
-        '''
-            text = <start> i am yash <end>
-            vocab = { i: 1, am : 2, yash: 3, start 4}
+# templating 
+templates = Jinja2Templates(directory="templates")
 
-            token = [i, am ,yash]
-            encode = [1 2, 3, 4]
+# input schema for dialogue => string
+class DialogueInput(BaseModel):
+    dialogue: str
 
-            summary_ = [[4, 3,1, 5]]
 
-            summary = yash i
+# clean input
+def clean_data(text):
+    text = re.sub(r"\r\n", " ", text) #lines
+    text = re.sub(r"\s+", " ", text) #spaces
+    text = re.sub(r"<.*?>", " ", text) #html tags <p> <h1>
+    text = text.strip().lower()
+    return text
 
-        
-        '''
+# summarization function
+def summarize_dialogue(dialogue : str) -> str:
+  dialogue = clean_data(dialogue) #clean
 
-    return render_template("output.html", data = {"summary": summary})
+  # tokenize
+  inputs= tokenizer(
+      dialogue,
+      padding="max_length",
+      max_length = 512,
+      truncation=True,
+      return_tensors="pt"
+  ).to(device)
 
-if __name__ == '__main__': # It Allows You to Execute Code When the File Runs as a Script
-    app.run()
+  # generate the summary => token ids
+  model.to(device)
+  targets = model.generate(
+      input_ids = inputs["input_ids"],
+      attention_mask=inputs["attention_mask"],
+      max_length=150,
+      num_beams=4,
+      early_stopping=True
+  )
+
+  # decoded our output
+
+  summary = tokenizer.decode(targets[0], skip_special_tokens=True) #EOS, SEP
+  return summary
+
+
+# API Endpoints
+@app.post("/summarize/")
+async def summarize(dialogue_input: DialogueInput):
+    dialogue = dialogue_input.dialogue
+    summary = summarize_dialogue(dialogue)
+    return {"summary": summary}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home(request: Request):
+    return templates.TemplateResponse(
+        request=request,
+        name="index.html",
+        context={"request": request}
+    )
